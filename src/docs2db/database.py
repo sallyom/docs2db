@@ -51,6 +51,45 @@ def get_db_config() -> Dict[str, str]:
     return config
 
 
+def get_container_runtime() -> str:
+    """Detect the available container runtime (podman or docker).
+
+    Returns:
+        "podman" or "docker" depending on what's available
+
+    Raises:
+        ConfigurationError: If neither podman nor docker is found
+    """
+    for runtime in ["podman", "docker"]:
+        try:
+            subprocess.run(
+                [runtime, "--version"],
+                capture_output=True,
+                check=True,
+            )
+            return runtime
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            continue
+
+    raise ConfigurationError(
+        "Neither podman nor docker found. Please install podman or docker."
+    )
+
+
+def get_container_name() -> str:
+    """Get the database container name from the compose file.
+
+    Returns:
+        The container name for the database service
+    """
+    compose_file = Path(__file__).parent.parent.parent / "postgres-compose.yml"
+
+    with open(compose_file, "r") as f:
+        compose_data = yaml.safe_load(f)
+
+    return compose_data["services"]["db"]["container_name"]
+
+
 class DatabaseManager:
     """Manages PostgreSQL database for pgvector storage."""
 
@@ -1563,8 +1602,6 @@ def dump_database(
         DatabaseError: If dump operation fails
     """
     config = get_db_config()
-    host = host if host is not None else config["host"]
-    port = port if port is not None else int(config["port"])
     db = db if db is not None else config["database"]
     user = user if user is not None else config["user"]
     password = password if password is not None else config["password"]
@@ -1572,39 +1609,51 @@ def dump_database(
     output_path = Path(output_file)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    logger.info(f"Creating database dump: {user}@{host}:{port}/{db}")
+    logger.info(f"Creating database dump: {user}@{db}")
     logger.info(f"Output file: {output_file}")
 
-    # Build pg_dump command
-    cmd = [
-        "pg_dump",
-        f"--host={host}",
-        f"--port={port}",
-        f"--username={user}",
-        f"--dbname={db}",
-        "--no-password",  # Use PGPASSWORD env var instead
-        "--file",
-        str(output_path),
-    ]
-
-    if verbose:
-        cmd.append("--verbose")
-
-    env = os.environ.copy()
-    if password:
-        env["PGPASSWORD"] = password
-
     try:
+        # Get container runtime and container name
+        runtime = get_container_runtime()
+        container_name = get_container_name()
+
+        logger.info(f"Using {runtime} to run pg_dump in container {container_name}")
+
+        # Build pg_dump command to run inside the container
+        # Inside the container, we connect to localhost
+        pg_dump_cmd = [
+            "pg_dump",
+            "--username=" + user,
+            "--dbname=" + db,
+            "--no-password",  # Use PGPASSWORD env var instead
+        ]
+
+        if verbose:
+            pg_dump_cmd.append("--verbose")
+
+        # Build the container exec command
+        cmd = [runtime, "exec"]
+
+        # Set PGPASSWORD environment variable in the container
+        if password:
+            cmd.extend(["-e", f"PGPASSWORD={password}"])
+
+        cmd.append(container_name)
+        cmd.extend(pg_dump_cmd)
+
         logger.info("Creating database dump...")
 
-        # Run pg_dump
-        subprocess.run(
+        # Run pg_dump and capture output
+        result = subprocess.run(
             cmd,
-            env=env,
-            capture_output=not verbose,
+            capture_output=True,
             text=True,
             check=True,
         )
+
+        # Write the output to the file
+        with open(output_path, "w") as f:
+            f.write(result.stdout)
 
         # Check if file was created and get size
         if output_path.exists():
@@ -1624,7 +1673,7 @@ def dump_database(
         ) from e
     except FileNotFoundError as e:
         raise ConfigurationError(
-            "pg_dump command not found. Please install PostgreSQL client tools."
+            f"Container runtime not found. Please install podman or docker."
         ) from e
 
 
@@ -1656,8 +1705,6 @@ def restore_database(
         DatabaseError: If restore operation fails
     """
     config = get_db_config()
-    host = host if host is not None else config["host"]
-    port = port if port is not None else int(config["port"])
     db = db if db is not None else config["database"]
     user = user if user is not None else config["user"]
     password = password if password is not None else config["password"]
@@ -1666,39 +1713,52 @@ def restore_database(
     if not input_path.exists():
         raise DatabaseError(f"Dump file not found: {input_file}")
 
-    logger.info(f"Restoring database dump: {user}@{host}:{port}/{db}")
+    logger.info(f"Restoring database dump: {user}@{db}")
     logger.info(f"Input file: {input_file}")
 
-    # Build psql command
-    cmd = [
-        "psql",
-        f"--host={host}",
-        f"--port={port}",
-        f"--username={user}",
-        f"--dbname={db}",
-        "--no-password",  # Use PGPASSWORD env var instead
-        "--file",
-        str(input_path),
-    ]
-
-    if not verbose:
-        cmd.append("--quiet")
-
-    env = os.environ.copy()
-    if password:
-        env["PGPASSWORD"] = password
-
     try:
+        # Get container runtime and container name
+        runtime = get_container_runtime()
+        container_name = get_container_name()
+
+        logger.info(f"Using {runtime} to run psql in container {container_name}")
+
+        # Build psql command to run inside the container
+        # Inside the container, we connect to localhost
+        psql_cmd = [
+            "psql",
+            "--username=" + user,
+            "--dbname=" + db,
+            "--no-password",  # Use PGPASSWORD env var instead
+        ]
+
+        if not verbose:
+            psql_cmd.append("--quiet")
+
+        # Build the container exec command with -i for interactive/stdin
+        cmd = [runtime, "exec", "-i"]
+
+        # Set PGPASSWORD environment variable in the container
+        if password:
+            cmd.extend(["-e", f"PGPASSWORD={password}"])
+
+        cmd.append(container_name)
+        cmd.extend(psql_cmd)
+
         logger.info("Restoring database from dump...")
 
-        # Run psql
-        subprocess.run(
-            cmd,
-            env=env,
-            capture_output=not verbose,
-            text=True,
-            check=True,
-        )
+        # Run psql and pipe the dump file to stdin
+        with open(input_path, "r") as dump_file:
+            result = subprocess.run(
+                cmd,
+                stdin=dump_file,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+        if verbose and result.stdout:
+            logger.info(result.stdout)
 
         logger.info(f"Database restored successfully from: {input_file}")
         return True
@@ -1712,7 +1772,7 @@ def restore_database(
         ) from e
     except FileNotFoundError as e:
         raise ConfigurationError(
-            "psql command not found. Please install PostgreSQL client tools."
+            f"Container runtime not found. Please install podman or docker."
         ) from e
 
 

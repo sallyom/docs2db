@@ -4,7 +4,7 @@ import json
 import os
 import time
 from datetime import datetime, timezone
-from functools import cache
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -34,12 +34,17 @@ CURRENT_METADATA = {
 }
 
 
-def is_chunks_stale(chunks_file: Path, source_file: Path) -> bool:
+def is_chunks_stale(
+    chunks_file: Path,
+    source_file: Path,
+    tokenizer_model: str = "sentence-transformers/all-MiniLM-L6-v2",
+) -> bool:
     """Check if chunks file is stale compared to source.
 
     Args:
         chunks_file: Path to the chunks file to check
         source_file: Path to the source file to compare against
+        tokenizer_model: Tokenizer model to compare against
 
     Returns:
         bool: True if chunks file needs regeneration, False if current
@@ -55,7 +60,12 @@ def is_chunks_stale(chunks_file: Path, source_file: Path) -> bool:
             return True
 
         stored_params = metadata["processing"]["parameters"]
-        if stored_params != CURRENT_METADATA:
+        current_metadata = {
+            "max_tokens": CHUNKING_CONFIG["max_tokens"],
+            "merge_peers": CHUNKING_CONFIG["merge_peers"],
+            "tokenizer_model": tokenizer_model,
+        }
+        if stored_params != current_metadata:
             return True
 
         return False
@@ -96,10 +106,10 @@ def source_files(
     return count, source_files_iter()
 
 
-@cache
-def get_tokenizer():
+@lru_cache(maxsize=8)
+def get_tokenizer(tokenizer_model: str = "sentence-transformers/all-MiniLM-L6-v2"):
     hf_tokenizer = AutoTokenizer.from_pretrained(
-        CHUNKING_CONFIG["tokenizer_model"],
+        tokenizer_model,
         local_files_only=True,
         use_fast=True,
     )
@@ -110,21 +120,24 @@ def get_tokenizer():
 
 
 def generate_chunks_for_document(
-    source_str: str, content_dir: Path, force: bool
+    source_str: str,
+    content_dir: Path,
+    force: bool,
+    tokenizer_model: str = "sentence-transformers/all-MiniLM-L6-v2",
 ) -> Path:
     """Generate chunks for a document."""
 
     source_file = Path(source_str)
     chunks_file = source_file.with_suffix(".chunks.json")
 
-    if not force and not is_chunks_stale(chunks_file, source_file):
+    if not force and not is_chunks_stale(chunks_file, source_file, tokenizer_model):
         return chunks_file
 
     dl_doc = DoclingDocument.model_validate_json(
         json_data=source_file.read_text().encode("utf-8")
     )
 
-    chunker = HybridChunker(tokenizer=get_tokenizer(), merge_peers=True)
+    chunker = HybridChunker(tokenizer=get_tokenizer(tokenizer_model), merge_peers=True)
     chunks_data = []
     for chunk in chunker.chunk(dl_doc=dl_doc):
         enriched_text = chunker.contextualize(chunk=chunk)
@@ -147,7 +160,7 @@ def generate_chunks_for_document(
                 "parameters": {
                     "max_tokens": CHUNKING_CONFIG["max_tokens"],
                     "merge_peers": CHUNKING_CONFIG["merge_peers"],
-                    "tokenizer_model": CHUNKING_CONFIG["tokenizer_model"],
+                    "tokenizer_model": tokenizer_model,
                 },
             },
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -170,12 +183,14 @@ def generate_chunks_batch(
     source_files: list[str],
     content_dir: str,
     force: bool = False,
+    tokenizer_model: str = "sentence-transformers/all-MiniLM-L6-v2",
 ) -> dict[str, Any]:
     """Worker function for generating chunks files by the batch.
 
     Args:
         source_files: List of file paths (as strings) to process in this batch
         force: If True, reprocess files even if chunks are up-to-date
+        tokenizer_model: Tokenizer model to use for chunking
 
     Returns:
         dict[str, Any]: Processing results containing:
@@ -207,7 +222,9 @@ def generate_chunks_batch(
     for file in source_files:
         try:
             last_file = file
-            generate_chunks_for_document(file, content_dir_path, force=force)
+            generate_chunks_for_document(
+                file, content_dir_path, force=force, tokenizer_model=tokenizer_model
+            )
             successes += 1
         except Exception as e:
             errors += 1
@@ -229,7 +246,11 @@ def generate_chunks_batch(
 
 
 def generate_chunks(
-    content_dir: str, pattern: str, force: bool = False, dry_run: bool = False
+    content_dir: str,
+    pattern: str,
+    force: bool = False,
+    dry_run: bool = False,
+    tokenizer_model: str = "sentence-transformers/all-MiniLM-L6-v2",
 ) -> bool:
     """Generate .chunks.json files from source files using multiprocessing.
 
@@ -238,6 +259,7 @@ def generate_chunks(
         pattern (str): File pattern to process.
         force (bool): Force processing even if output already exists.
         dry_run (bool): Show what would be processed without doing it.
+        tokenizer_model (str): Tokenizer model to use for chunking.
 
     Returns:
         bool: True if successful, False if any errors occurred.
@@ -246,13 +268,13 @@ def generate_chunks(
 
     logger.info(
         "\nChunking configuration:\n"
-        f"  Model      : {CHUNKING_CONFIG['tokenizer_model']}\n"
+        f"  Model      : {tokenizer_model}\n"
         f"  Max tokens : {CHUNKING_CONFIG['max_tokens']}\n"
         f"  Merge peers: {CHUNKING_CONFIG['merge_peers']}\n"
         f"  Chunker    : {CHUNKING_CONFIG['chunker_class']}"
     )
 
-    ensure_model_available(model_id=CHUNKING_CONFIG["tokenizer_model"])
+    ensure_model_available(model_id=tokenizer_model)
 
     count, source_iter = source_files(content_dir, pattern)
 
@@ -269,7 +291,7 @@ def generate_chunks(
 
     chunker = BatchProcessor(
         worker_function=generate_chunks_batch,
-        worker_args=(content_dir, force),
+        worker_args=(content_dir, force, tokenizer_model),
         progress_message="Chunking files...",
         batch_size=5,
         mem_threshold_mb=2000,

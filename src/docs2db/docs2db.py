@@ -51,6 +51,10 @@ def chunk(
     content_dir: Annotated[
         str, typer.Option(help="Path to content directory")
     ] = "content",
+    tokenizer_model: Annotated[
+        str,
+        typer.Option(help="Tokenizer model for chunking (should match embedding model)"),
+    ] = "sentence-transformers/all-MiniLM-L6-v2",
     pattern: Annotated[str, typer.Option(help="File pattern to process")] = "**/*.json",
     force: Annotated[
         bool, typer.Option(help="Force reprocessing even if up-to-date")
@@ -59,9 +63,14 @@ def chunk(
         bool, typer.Option(help="Show what would process without doing it")
     ] = False,
 ) -> None:
-    """Generate chunks for content files."""
+    """Generate chunks for content files.
+
+    NOTE: It's recommended to use the same model for the tokenizer as you will use
+    for embeddings to ensure token counts align properly. The default matches the
+    embedding model default (all-MiniLM-L6-v2).
+    """
     try:
-        if not generate_chunks(content_dir, pattern, force, dry_run):
+        if not generate_chunks(content_dir, pattern, force, dry_run, tokenizer_model):
             raise typer.Exit(1)
     except Docs2DBException as e:
         logger.error(str(e))
@@ -75,8 +84,8 @@ def embed(
     ] = "content",
     model: Annotated[
         str,
-        typer.Option(help="Embedding model to use (granite-30m-english)"),
-    ] = "granite-30m-english",
+        typer.Option(help="Embedding model to use (should match tokenizer model)"),
+    ] = "all-MiniLM-L6-v2",
     pattern: Annotated[
         str, typer.Option(help="File pattern for chunks files")
     ] = "**/*.chunks.json",
@@ -87,7 +96,11 @@ def embed(
         bool, typer.Option(help="Show what would process without doing it")
     ] = False,
 ) -> None:
-    """Generate embeddings for chunked content files."""
+    """Generate embeddings for chunked content files.
+
+    NOTE: It's recommended to use the same model for embeddings as you used for
+    the tokenizer during chunking to ensure token counts align properly.
+    """
     try:
         if not generate_embeddings(content_dir, model, pattern, force, dry_run):
             raise typer.Exit(1)
@@ -103,8 +116,8 @@ def load(
     ] = "content",
     model: Annotated[
         str,
-        typer.Option(help="Embedding model to load (granite-30m-english)"),
-    ] = "granite-30m-english",
+        typer.Option(help="Embedding model to load (should match embedding model used)"),
+    ] = "all-MiniLM-L6-v2",
     pattern: Annotated[
         str, typer.Option(help="File pattern for source files")
     ] = "**/*.json",

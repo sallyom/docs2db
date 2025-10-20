@@ -374,14 +374,60 @@ class WatsonEmbeddingProvider(EmbeddingProvider):
 
 
 class SentenceTransformerProvider(EmbeddingProvider):
-    """Sentence Transformers provider - placeholder for now."""
+    """Sentence Transformers provider for models like all-MiniLM-L6-v2."""
+
+    def __init__(self, model_name: str, config: Dict[str, Any], device: str):
+        super().__init__(model_name, config, device)
+        self._model = None
+
+    def _get_model(self):
+        """Get or create the Sentence Transformer model."""
+        if self._model is None:
+            try:
+                from sentence_transformers import SentenceTransformer
+
+                logger.info(f"Loading Sentence Transformer model: {self.model_id}")
+                self._model = SentenceTransformer(self.model_id, device=self.device)
+                logger.info(f"Model loaded successfully on device: {self.device}")
+            except Exception as e:
+                logger.error(f"Failed to load Sentence Transformer model: {e}")
+                raise
+
+        return self._model
 
     def generate_embeddings(self, texts: List[str]) -> List[List[float]]:
         """Generate embeddings using Sentence Transformers."""
-        # TODO: Implement based on existing SentenceTransformerProvider
-        raise NotImplementedError(
-            "Sentence Transformers provider implementation needed"
-        )
+        import gc
+
+        try:
+            model = self._get_model()
+
+            # Process in batches
+            all_embeddings = []
+            for i in range(0, len(texts), self.batch_size):
+                batch = texts[i : i + self.batch_size]
+                # encode returns numpy arrays, convert to list
+                embeddings = model.encode(
+                    batch,
+                    batch_size=self.batch_size,
+                    show_progress_bar=False,
+                    convert_to_numpy=True,
+                )
+                all_embeddings.extend([emb.tolist() for emb in embeddings])
+
+            return all_embeddings
+        finally:
+            # Cleanup
+            if self.device == "mps":
+                try:
+                    import torch
+
+                    torch.mps.empty_cache()
+                    torch.mps.synchronize()
+                except Exception:
+                    pass
+
+            gc.collect()
 
 
 class NoInstructEmbeddingProvider(EmbeddingProvider):
@@ -402,6 +448,9 @@ class E5EmbeddingProvider(EmbeddingProvider):
         raise NotImplementedError("E5 provider implementation needed")
 
 
+# IMPORTANT: The embedding model should match the tokenizer model used during chunking
+# to ensure token counts align properly. The default model 'all-MiniLM-L6-v2' matches
+# the default tokenizer model in CHUNKING_CONFIG.
 EMBEDDING_CONFIGS = {
     "slate-125m-english-rtrvr-v2": {
         "keyword": "slate",
@@ -434,6 +483,14 @@ EMBEDDING_CONFIGS = {
         "provider": "granite",
         "batch_size": 64,
         "cls": GraniteEmbeddingProvider,
+    },
+    "all-MiniLM-L6-v2": {
+        "keyword": "minilm",
+        "model_id": "sentence-transformers/all-MiniLM-L6-v2",
+        "dimensions": 384,
+        "provider": "sentence-transformers",
+        "batch_size": 32,
+        "cls": SentenceTransformerProvider,
     },
 }
 
